@@ -1,6 +1,8 @@
 /* DoN Congressional Map — draft
- * Data:  data/map_data.xlsx (edited by hand)  +  geo/*.topojson (boundaries)
- * Libs:  MapLibre GL, topojson-client, SheetJS, Turf
+ * Data:  data/map_data.xlsx (edited by hand)
+ *        geo/boundaries.pmtiles (district + state outlines as map tiles)  and  geo/lookups.json
+ *        (pre-computed districts for every site) — both made by prep/build.mjs
+ * Libs:  MapLibre GL, PMTiles, topojson-client, SheetJS, Turf
  */
 (() => {
   'use strict';
@@ -32,8 +34,8 @@
     AS: [[-171.2, -14.6], [-168.1, -14.1]]
   };
   const HOVER_DELAY = 500;
-  const LO_Z = 7; // below this zoom the light district file is drawn
-  const DISTRICT_FILL = ['district-fill', 'district-fill-lo'];
+  const DISTRICT_FILL = ['district-fill'];
+  const DEBUG = new URLSearchParams(location.search).has('debug');
   const IS_TOUCH = window.matchMedia('(hover: none)').matches;
   const HOUSE_CORE = ['District', 'State', 'Name', 'Party', 'Status'];
   const SENATE_CORE = ['State', 'Name', 'Party', 'Class', 'Status'];
@@ -43,11 +45,10 @@
     chamber: 'house',
     house: new Map(),          // 'VA-2' -> row
     senate: new Map(),         // 'VA'   -> [row, row]
-    districts: null,           // FeatureCollection
-    districtById: new Map(),
-    districtBbox: new Map(),
-    states: null,
-    stateByAbbr: new Map(),
+    districtIds: [],           // every district id, e.g. 'VA-2'
+    districtBbox: new Map(),   // id -> [w, s, e, n]   (from lookups.json)
+    stateBbox: new Map(),      // 'VA' -> [w, s, e, n]
+    districtGeom: null,        // id -> polygon; only downloaded if a site is missing from lookups.json
     inst: [],                  // installation features (polygons or points)
     instById: new Map(),
     contractors: [],
@@ -87,18 +88,15 @@
   const isNo = (v) => /^(no|n|false|0)$/i.test(String(v).trim());
 
   async function load() {
-    const [dTopo, dLoTopo, sTopo, iTopo, labels, xbuf] = await Promise.all([
-      fetchJSON('geo/districts.topojson'),
-      fetchJSON('geo/districts_lo.topojson'),
-      fetchJSON('geo/states.topojson'),
+    const [LK, iTopo, labels, xbuf] = await Promise.all([
+      fetchJSON('geo/lookups.json').catch(() => ({ districts: {}, states: {}, inst: {}, con: {} })),
       fetchJSON('geo/installations.topojson'),
       fetchJSON('geo/district_labels.geojson'),
       fetch('data/map_data.xlsx', { cache: 'no-cache' }).then((r) => { if (!r.ok) throw new Error('map_data.xlsx missing'); return r.arrayBuffer(); })
     ]);
 
-    S.districts = topojson.feature(dTopo, dTopo.objects.districts);
-    S.districtsLo = topojson.feature(dLoTopo, dLoTopo.objects.districts);
-    S.states = topojson.feature(sTopo, sTopo.objects.states);
+    for (const [id, bb] of Object.entries(LK.districts)) { S.districtIds.push(id); S.districtBbox.set(id, bb); }
+    for (const [st, bb] of Object.entries(LK.states)) S.stateBbox.set(st, bb);
     const instGeo = topojson.feature(iTopo, iTopo.objects.installations);
 
     const wb = XLSX.read(xbuf, { type: 'array' });
@@ -107,13 +105,6 @@
       if (!r.State) continue; const k = String(r.State).toUpperCase();
       if (!S.senate.has(k)) S.senate.set(k, []); S.senate.get(k).push(r);
     }
-
-    for (const f of S.districts.features) {
-      const id = f.properties.id; const rep = S.house.get(id);
-      f.properties.party = rep ? (rep.Party || 'U') : 'X';
-      S.districtById.set(id, f); S.districtBbox.set(id, turf.bbox(f));
-    }
-    for (const f of S.states.features) S.stateByAbbr.set(f.properties.st, f);
 
     // installations: geometry from topojson joined to sheet rows by ID; rows w/o geometry use lat/lon
     const geomById = new Map(instGeo.features.map((f) => [f.properties.id, f.geometry]));
@@ -155,12 +146,18 @@
         properties: { id, name: r.Facility || r.Company, company: r.Company || '', category: r.Category || '', state: String(r.State || '').trim().toUpperCase(), row: r } });
     }
 
+    S.lookups = LK;
     return labels;
   }
 
   // ---------------------------------------------------------------- map
+  const tileProtocol = new pmtiles.Protocol();
+  maplibregl.addProtocol('pmtiles', tileProtocol.tile);
+  const BOUNDARY_TILES = `pmtiles://${new URL('geo/boundaries.pmtiles', location.href).href}`;
+
   const map = new maplibregl.Map({
     container: 'map',
+    fadeDuration: 0,           // no label fade animations (fewer redraws on slow machines)
     bounds: CONUS,
     fitBoundsOptions: { padding: 20 },
     minZoom: 1.5,
@@ -190,15 +187,9 @@
   map.addControl(new maplibregl.ScaleControl({ unit: 'imperial' }), 'bottom-left');
 
   function addLayers(labels) {
-    map.addSource('states', { type: 'geojson', data: S.states, promoteId: 'st' });
-    // Two copies of the district lines: a light one (400 m detail) for the zoomed-out view and the
-    // full-detail one from zoom LO_Z in. Drawing the full file at national scale is what makes slower laptops lag.
-    map.addSource('districts', { type: 'geojson', data: S.districts, promoteId: 'id', tolerance: 0.3, maxzoom: 13 });
-    map.addSource('districts-lo', { type: 'geojson', data: S.districtsLo, promoteId: 'id', maxzoom: LO_Z });
-    const addDistrictLayer = (def) => {
-      map.addLayer({ ...def, minzoom: LO_Z });
-      map.addLayer({ ...def, id: `${def.id}-lo`, source: 'districts-lo', maxzoom: LO_Z });
-    };
+    // District + state outlines come pre-cut into tiles: the browser only downloads the area on screen,
+    // already simplified for the current zoom (prep/build.mjs).
+    map.addSource('bounds', { type: 'vector', url: BOUNDARY_TILES, promoteId: { districts: 'id', states: 'st' } });
     map.addSource('district-labels', { type: 'geojson', data: labels });
     map.addSource('inst', { type: 'geojson', data: { type: 'FeatureCollection', features: S.inst }, promoteId: 'id' });
     map.addSource('inst-pts', {
@@ -208,24 +199,29 @@
     map.addSource('contractors', { type: 'geojson', data: { type: 'FeatureCollection', features: S.contractors }, promoteId: 'id' });
 
     const fs = (key, on, off) => ['case', ['boolean', ['feature-state', key], false], on, off];
+    const SEL = ['boolean', ['feature-state', 'sel'], false], HOV = ['boolean', ['feature-state', 'hover'], false];
+    const lit = (sel, hov, off) => ['case', SEL, sel, HOV, hov, off];  // selected / hovered / normal
+    const fillOpacity = lit(0.1, 0.06, 0);
 
-    // --- states (senate hover target + outlines)
-    map.addLayer({ id: 'state-fill', type: 'fill', source: 'states',
-      paint: { 'fill-color': '#1f3864', 'fill-opacity': ['case', ['boolean', ['feature-state', 'sel'], false], 0.1, ['boolean', ['feature-state', 'hover'], false], 0.06, 0] } });
+    // --- states (senate hover target). Hidden in House view so it isn't drawn for nothing.
+    map.addLayer({ id: 'state-fill', type: 'fill', source: 'bounds', 'source-layer': 'states', layout: { visibility: 'none' },
+      paint: { 'fill-color': '#1f3864', 'fill-opacity': fillOpacity } });
 
-    // --- districts
-    addDistrictLayer({ id: 'district-fill', type: 'fill', source: 'districts',
-      paint: { 'fill-color': '#1f3864', 'fill-opacity': ['case', ['boolean', ['feature-state', 'sel'], false], 0.1, ['boolean', ['feature-state', 'hover'], false], 0.06, 0] } });
-    addDistrictLayer({ id: 'district-line', type: 'line', source: 'districts',
+    // --- districts. The hover/selected outline is the same line layer drawn thicker and darker
+    // (previously a second, invisible copy of every district line).
+    map.addLayer({ id: 'district-fill', type: 'fill', source: 'bounds', 'source-layer': 'districts',
+      paint: { 'fill-color': '#1f3864', 'fill-opacity': fillOpacity } });
+    map.addLayer({ id: 'district-line', type: 'line', source: 'bounds', 'source-layer': 'districts',
       paint: {
-        'line-color': '#9aa4b2',
-        'line-width': ['interpolate', ['linear'], ['zoom'], 4, 0.4, 8, 0.9, 12, 1.6],
-        'line-opacity': ['interpolate', ['linear'], ['zoom'], 3.6, 0, 5, 1]
+        'line-color': lit('#1f3864', '#1f3864', '#9aa4b2'),
+        'line-width': ['interpolate', ['linear'], ['zoom'], 4, lit(3, 2, 0.4), 8, lit(3, 2, 0.9), 12, lit(3.5, 2.5, 1.6)],
+        'line-opacity': ['interpolate', ['linear'], ['zoom'], 3.6, lit(1, 1, 0), 5, 1]
       } });
 
-    // --- state outlines on top of district lines
-    map.addLayer({ id: 'state-line', type: 'line', source: 'states',
-      paint: { 'line-color': '#3b4452', 'line-width': ['interpolate', ['linear'], ['zoom'], 3, 0.7, 8, 1.6, 12, 2.4] } });
+    // --- state outlines on top of district lines (darker + thicker when a state is hovered/selected in Senate view)
+    map.addLayer({ id: 'state-line', type: 'line', source: 'bounds', 'source-layer': 'states',
+      paint: { 'line-color': lit('#1f3864', '#1f3864', '#3b4452'),
+        'line-width': ['interpolate', ['linear'], ['zoom'], 3, lit(3.2, 2.4, 0.7), 8, lit(3.2, 2.6, 1.6), 12, lit(3.4, 2.8, 2.4)] } });
 
     // --- installations (semi-translucent outlines)
     const instColor = ['match', ['get', 'group'], 'usmc', GROUP_COLOR.usmc, 'joint', GROUP_COLOR.joint, 'reserve', GROUP_COLOR.reserve, GROUP_COLOR.navy];
@@ -249,12 +245,6 @@
     map.addLayer({ id: 'con-pt', type: 'circle', source: 'contractors',
       paint: { 'circle-color': '#d97706', 'circle-radius': ['interpolate', ['linear'], ['zoom'], 3, 2.6, 7, 4.5, 12, 6.5],
         'circle-stroke-color': '#fff', 'circle-stroke-width': 1 } });
-
-    // --- highlighted outlines (selected/hovered district or state)
-    addDistrictLayer({ id: 'district-hl', type: 'line', source: 'districts',
-      paint: { 'line-color': '#1f3864', 'line-width': ['case', ['boolean', ['feature-state', 'sel'], false], 3, ['boolean', ['feature-state', 'hover'], false], 2, 0] } });
-    map.addLayer({ id: 'state-hl', type: 'line', source: 'states', layout: { visibility: 'none' },
-      paint: { 'line-color': '#1f3864', 'line-width': ['case', ['boolean', ['feature-state', 'sel'], false], 3.2, ['boolean', ['feature-state', 'hover'], false], 2.4, 0] } });
 
     // --- labels
     map.addLayer({ id: 'district-label', type: 'symbol', source: 'district-labels', minzoom: 5.5,
@@ -298,8 +288,8 @@
     S.chamber = ch;
     document.querySelectorAll('.chamber button').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.chamber === ch)));
     const house = ch === 'house';
-    for (const id of [...DISTRICT_FILL, 'district-line', 'district-line-lo', 'district-label', 'district-hl', 'district-hl-lo']) map.setLayoutProperty(id, 'visibility', house ? 'visible' : 'none');
-    map.setLayoutProperty('state-hl', 'visibility', house ? 'none' : 'visible');
+    for (const id of ['district-fill', 'district-line', 'district-label']) map.setLayoutProperty(id, 'visibility', house ? 'visible' : 'none');
+    map.setLayoutProperty('state-fill', 'visibility', house ? 'none' : 'visible');
     clearHover(); clearSelection(); closePanel();
     $('#q').value = '';
     $('#q').placeholder = house ? 'Search a representative, district (VA-2), or installation' : 'Search a senator, state, or installation';
@@ -308,8 +298,8 @@
   // ---------------------------------------------------------------- feature-state helpers
   function setFS(target, on) {
     if (!target) return;
-    if (target.kind === 'district') { for (const src of ['districts', 'districts-lo']) map.setFeatureState({ source: src, id: target.id }, on); return; }
-    map.setFeatureState({ source: target.kind === 'state' ? 'states' : 'inst', id: target.id }, on);
+    if (target.kind === 'inst') { map.setFeatureState({ source: 'inst', id: target.id }, on); return; }
+    map.setFeatureState({ source: 'bounds', sourceLayer: target.kind === 'state' ? 'states' : 'districts', id: target.id }, on);
   }
   function clearSelection() {
     if (S.selected) { setFS(S.selected, { sel: false }); S.selected = null; }
@@ -319,16 +309,31 @@
   }
 
   // ---------------------------------------------------------------- spatial overlap (installation <-> district)
-  function bboxOverlap(a, b) { return a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]; }
+  function bboxOverlap(a, b) { return !!b && a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]; }
+
+  // District membership normally comes from geo/lookups.json (pre-computed by prep/build.mjs).
+  // Only rows that are new or moved since the last build are worked out here, and only then are the
+  // full district outlines downloaded.
+  const pointKey = (lon, lat) => `${(+lon).toFixed(5)},${(+lat).toFixed(5)}`;
+  const instKey = (f) => (f.properties.pointOnly ? pointKey(f.properties.lon, f.properties.lat) : 'outline');
+
+  function addInstDistricts(id, ds) {
+    S.instDistricts.set(id, ds);
+    for (const did of ds) { if (!S.districtInsts.has(did)) S.districtInsts.set(did, []); S.districtInsts.get(did).push(id); }
+  }
+  function addConDistricts(f, ds) {
+    S.conDistricts.set(f.properties.id, ds);
+    for (const did of ds) { if (!S.districtCons.has(did)) S.districtCons.set(did, []); S.districtCons.get(did).push(f); }
+  }
 
   // District for a single point. Points just offshore (piers, coarse shoreline) snap to the nearest district within ~3 km.
   function districtsAtPoint(lon, lat) {
     const pt = turf.point([lon, lat]); const out = [];
-    for (const [did, d] of S.districtById) if (bboxOverlap([lon, lat, lon, lat], S.districtBbox.get(did)) && turf.booleanPointInPolygon(pt, d)) out.push(did);
+    for (const [did, d] of S.districtGeom) if (bboxOverlap([lon, lat, lon, lat], S.districtBbox.get(did)) && turf.booleanPointInPolygon(pt, d)) out.push(did);
     if (out.length) return out;
     const pad = 0.03, box = [lon - pad, lat - pad, lon + pad, lat + pad];
     let best = null, bestKm = 3;
-    for (const [did, d] of S.districtById) {
+    for (const [did, d] of S.districtGeom) {
       if (!bboxOverlap(box, S.districtBbox.get(did))) continue;
       const ln = turf.polygonToLine(d);
       for (const l of ln.type === 'FeatureCollection' ? ln.features : [ln]) {
@@ -337,40 +342,51 @@
     }
     return best ? [best] : [];
   }
-
-  function computeContractorDistricts() {
-    S.conDistricts.clear(); S.districtCons.clear();
-    for (const f of S.contractors) {
-      const [lon, lat] = f.geometry.coordinates;
-      const ds = districtsAtPoint(lon, lat);
-      S.conDistricts.set(f.properties.id, ds);
-      for (const did of ds) { if (!S.districtCons.has(did)) S.districtCons.set(did, []); S.districtCons.get(did).push(f); }
+  function districtsForInst(f) {
+    const bb = turf.bbox(f), hits = [];
+    for (const [did, d] of S.districtGeom) {
+      if (!bboxOverlap(bb, S.districtBbox.get(did))) continue;
+      let hit = false;
+      try { hit = f.geometry.type === 'Point' ? turf.booleanPointInPolygon(f, d) : turf.booleanIntersects(f, d); }
+      catch (e) { hit = turf.booleanPointInPolygon(turf.point([f.properties.lon, f.properties.lat]), d); }
+      if (hit) hits.push(did);
     }
+    return hits;
   }
 
-  function computeOverlaps() {
-    computeContractorDistricts();
-    const ids = [...S.districtById.keys()];
-    const queue = [...S.inst];
-    const step = () => {
-      const t0 = performance.now();
-      while (queue.length && performance.now() - t0 < 30) {
-        const f = queue.shift(); const bb = turf.bbox(f); const hits = [];
-        for (const did of ids) {
-          if (!bboxOverlap(bb, S.districtBbox.get(did))) continue;
-          const d = S.districtById.get(did);
-          let hit = false;
-          try { hit = f.geometry.type === 'Point' ? turf.booleanPointInPolygon(f, d) : turf.booleanIntersects(f, d); }
-          catch (e) { hit = turf.booleanPointInPolygon(turf.point([f.properties.lon, f.properties.lat]), d); }
-          if (hit) hits.push(did);
-        }
-        S.instDistricts.set(f.properties.id, hits);
-        for (const did of hits) { if (!S.districtInsts.has(did)) S.districtInsts.set(did, []); S.districtInsts.get(did).push(f.properties.id); }
-      }
-      if (queue.length) setTimeout(step, 0);
-      else { S.overlapDone = true; refreshPanel(); }
-    };
-    step();
+  async function resolveDistricts() {
+    const LK = S.lookups || { inst: {}, con: {} };
+    const todoInst = [], todoCon = [];
+    for (const f of S.inst) {
+      const L = LK.inst[f.properties.id];
+      if (L && L.k === instKey(f)) addInstDistricts(f.properties.id, L.d); else todoInst.push(f);
+    }
+    for (const f of S.contractors) {
+      const L = LK.con[f.properties.id];
+      if (L && L.k === pointKey(...f.geometry.coordinates)) addConDistricts(f, L.d); else todoCon.push(f);
+    }
+    S.unresolved = todoInst.length + todoCon.length;
+    if (!S.unresolved) { S.overlapDone = true; refreshPanel(); return; }
+    console.info(`${S.unresolved} site(s) not in lookups.json — looking them up here. Run "npm run build" in prep/ to pre-compute them.`);
+    const dTopo = await fetchJSON('geo/districts.topojson');
+    S.districtGeom = new Map(topojson.feature(dTopo, dTopo.objects.districts).features.map((f) => [f.properties.id, f]));
+    if (!S.districtIds.length) { // lookups.json missing entirely: rebuild the district/state lists it normally provides
+      for (const [id, f] of S.districtGeom) { S.districtIds.push(id); S.districtBbox.set(id, turf.bbox(f)); }
+      const sTopo = await fetchJSON('geo/states.topojson');
+      for (const f of topojson.feature(sTopo, sTopo.objects.states).features) S.stateBbox.set(f.properties.st, turf.bbox(f));
+      buildIndex();
+    }
+    for (const f of todoCon) addConDistricts(f, districtsAtPoint(...f.geometry.coordinates));
+    const queue = [...todoInst];
+    await new Promise((done) => {
+      const step = () => {
+        const t0 = performance.now();
+        while (queue.length && performance.now() - t0 < 30) { const f = queue.shift(); addInstDistricts(f.properties.id, districtsForInst(f)); }
+        if (queue.length) setTimeout(step, 0); else done();
+      };
+      step();
+    });
+    S.overlapDone = true; refreshPanel();
   }
 
   // ---------------------------------------------------------------- rendering helpers
@@ -543,16 +559,16 @@
     map.fitBounds([[bbox[0], bbox[1]], [bbox[2], bbox[3]]], { padding: panelPadding(), maxZoom, duration: 900 });
   }
   function goDistrict(id) {
-    if (!S.districtById.has(id)) return;
+    if (!S.districtBbox.has(id)) return;
     setChamber('house');
     select('district', id); openPanel('district', id);
     fit(S.districtBbox.get(id), 12);
   }
   function goState(st) {
-    const f = S.stateByAbbr.get(st); if (!f) return;
+    const bb = S.stateBbox.get(st); if (!bb) return;
     setChamber('senate');
     select('state', st); openPanel('state', st);
-    fit(st === 'AK' ? [-170, 51, -129, 71.5] : turf.bbox(f), 9);
+    fit(st === 'AK' ? [-170, 51, -129, 71.5] : bb, 9);
   }
   function goInst(id) {
     const f = S.instById.get(id); if (!f) return;
@@ -646,7 +662,7 @@
   function showContractor(id) {
     const f = S.contractors.find((c) => c.properties.id === id); if (!f) return;
     const p = f.properties, r = p.row;
-    const ds = S.conDistricts.get(id) || districtsAtPoint(...f.geometry.coordinates);
+    const ds = S.conDistricts.get(id) || [];
     panelState = null; clearSelection();
     const kv = [['Products / programs', r['Products / Programs']], ['Category', p.category],
       ['Notes', r.Notes]].filter(([, v]) => v);
@@ -670,7 +686,7 @@
   let index = [];
   function buildIndex() {
     index = [];
-    for (const [id, f] of S.districtById) {
+    for (const id of S.districtIds) {
       const r = S.house.get(id); const unc = isUncalled(r);
       const [st, n] = id.split('-');
       index.push({ type: 'rep', key: id,
@@ -684,7 +700,7 @@
         sub: ['Senator', unc ? 'race uncalled' : (PARTY_NAME[String(r.Party).toUpperCase()] || r.Party), STATE_NAMES[st]].filter(Boolean).join(' · '),
         text: [unc ? '' : r.Name, STATE_NAMES[st], st, r.Notes || ''].join(' | ').toLowerCase() });
     }
-    for (const st of S.stateByAbbr.keys()) index.push({ type: 'state', key: st, title: STATE_NAMES[st] || st, sub: 'State — view senators', text: `${(STATE_NAMES[st] || st).toLowerCase()} | ${st.toLowerCase()}` });
+    for (const st of S.stateBbox.keys()) index.push({ type: 'state', key: st, title: STATE_NAMES[st] || st, sub: 'State — view senators', text: `${(STATE_NAMES[st] || st).toLowerCase()} | ${st.toLowerCase()}` });
     for (const f of S.inst) {
       const p = f.properties;
       index.push({ type: p.group === 'reserve' ? 'res' : 'inst', key: p.id, title: p.name, sub: `${p.category} · ${STATE_NAMES[p.state] || p.state}${p.minor ? ' · minor site' : ''}`,
@@ -779,6 +795,59 @@
   });
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && document.activeElement !== input) { closePanel(); clearSelection(); } });
 
+  // ---------------------------------------------------------------- ?debug diagnostics
+  // Open the site with ?debug at the end of the address to show what the browser is working with.
+  // "Copy" puts the readout on the clipboard so it can be pasted into an email or chat.
+  function startDebug() {
+    const box = document.createElement('div'); box.className = 'debug'; document.body.appendChild(box);
+    const gl = map.painter && map.painter.context && map.painter.context.gl;
+    let gpu = 'unknown', glVer = gl ? (typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext ? 'WebGL 2' : 'WebGL 1') : 'none';
+    try { const ext = gl.getExtension('WEBGL_debug_renderer_info'); gpu = ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER); } catch (e) { /* hidden by browser */ }
+    const software = /swiftshader|basic render|llvmpipe|software|warp/i.test(gpu);
+    const remote = /vmware|citrix|virtualbox|parallels|hyper-v|remote|indirect|microsoft basic/i.test(gpu);
+    let frames = 0, fps = 0, longN = 0, longMax = 0, longTotal = 0;
+    const tick = () => { frames++; requestAnimationFrame(tick); }; requestAnimationFrame(tick);
+    setInterval(() => { fps = frames; frames = 0; }, 1000);
+    try {
+      new PerformanceObserver((l) => { for (const e of l.getEntries()) { longN++; longTotal += e.duration; longMax = Math.max(longMax, e.duration); } })
+        .observe({ type: 'longtask', buffered: true });
+    } catch (e) { /* not supported */ }
+    const tileReqs = () => performance.getEntriesByType('resource').filter((e) => /boundaries\.pmtiles/.test(e.name));
+    const lines = () => {
+      const c = map.getCanvas(), cw = c.clientWidth, ch = c.clientHeight, dpr = window.devicePixelRatio;
+      const want = [Math.round(cw * dpr), Math.round(ch * dpr)], have = [c.width, c.height];
+      const sharp = have[0] >= want[0] - 2 && have[1] >= want[1] - 2;
+      const t = tileReqs();
+      return [
+        ['Browser', ['Edg', 'Firefox', 'Chrome', 'Version'].map((b) => (navigator.userAgent.match(new RegExp(`${b}/[\\d.]+`)) || [])[0]).find(Boolean)
+          ?.replace('Edg/', 'Edge ').replace('Version/', 'Safari ').replace('/', ' ') || navigator.userAgent],
+        ['Graphics chip', gpu + (software ? '  ⚠ SOFTWARE rendering' : '') + (remote ? '  ⚠ looks like a virtual/remote desktop' : '')],
+        ['Graphics API', glVer],
+        ['Display scaling', `${Math.round(dpr * 100)}%  (includes browser zoom)`],
+        ['Map drawn at', `${have[0]}×${have[1]} px for a ${cw}×${ch} area` + (sharp ? '  ✓ full sharpness' : `  ⚠ reduced (needs ${want[0]}×${want[1]})`)],
+        ['Frame rate', `${fps} fps` + (fps && fps < 30 ? '  ⚠ choppy' : '')],
+        ['Main-thread stalls', `${longN} over 50 ms, longest ${Math.round(longMax)} ms, total ${Math.round(longTotal)} ms`],
+        ['Ready after', S.readyMs ? `${(S.readyMs / 1000).toFixed(1)} s` : '…'],
+        ['Sites looked up live', S.unresolved == null ? '…' : `${S.unresolved}` + (S.unresolved ? '  (run the prep build)' : '  ✓ all pre-computed')],
+        ['Tile downloads', `${t.length} requests, ${Math.round(t.reduce((a, e) => a + (e.transferSize || 0), 0) / 1024)} KB`],
+        ['CPU cores / memory', `${navigator.hardwareConcurrency || '?'} cores / ${navigator.deviceMemory ? navigator.deviceMemory + ' GB+' : '?'}`],
+        ['JS memory', performance.memory ? `${Math.round(performance.memory.usedJSHeapSize / 1e6)} MB` : 'n/a'],
+        ['Zoom', map.getZoom().toFixed(1)]
+      ];
+    };
+    const render = () => {
+      box.innerHTML = '<b>Diagnostics</b> <button type="button">Copy</button><dl>' +
+        lines().map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('') + '</dl>';
+    };
+    box.addEventListener('click', (e) => {
+      if (e.target.tagName !== 'BUTTON') return;
+      const text = lines().map(([k, v]) => `${k}: ${v}`).join('\n');
+      (navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject()).then(() => { e.target.textContent = 'Copied'; },
+        () => { window.prompt('Copy this text:', text); });
+    });
+    render(); setInterval(render, 1000);
+  }
+
   // ---------------------------------------------------------------- boot
   const dataReady = load(); // start downloading data while the map initialises
   dataReady.catch(() => {});
@@ -801,8 +870,10 @@
         map.on('movestart', () => { card.hidden = true; tip.hidden = true; });
       }
       map.on('click', onClick);
+      S.readyMs = performance.now();
       setStatus('Ready'); setTimeout(() => $('#status').classList.add('hide'), 600);
-      setTimeout(computeOverlaps, 50);
+      resolveDistricts().catch((e) => console.error(e));
+      if (DEBUG) startDebug();
     } catch (err) {
       console.error(err);
       setStatus(`Could not load data: ${err.message}`, 'err');

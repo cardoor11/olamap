@@ -41,8 +41,10 @@
     <label><input type="checkbox" data-layer="navy" checked><span class="sw sw-navy"></span>Navy installations</label>
     <label><input type="checkbox" data-layer="usmc" checked><span class="sw sw-usmc"></span>Marine Corps installations</label>
     <label><input type="checkbox" data-layer="joint" checked><span class="sw sw-joint"></span>Joint bases (Navy tenant)</label>
-    <label><input type="checkbox" data-layer="reserve" checked><span class="sw sw-res"></span>Reserve centers (Navy &amp; USMC)</label>
+    <label><input type="checkbox" data-layer="reserve"><span class="sw sw-res"></span>Reserve centers (Navy &amp; USMC)</label>
     <label><input type="checkbox" data-layer="contractors" checked><span class="sw sw-con"></span>Defense contractors</label>
+    <hr>
+    <label><input type="checkbox" data-layer="newMembers"><span class="sw sw-new"></span>Highlight new member districts</label>
     <!-- Street background toggle hidden for now:
     <label><input type="checkbox" data-layer="basemap"><span class="sw sw-base"></span>Street map background</label>
     -->
@@ -59,6 +61,27 @@
       </select>
     </label>
   </section>
+
+  <button id="helpBtn" class="help-tab" aria-expanded="false" aria-controls="help">Features &amp; Instructions</button>
+  <aside id="help" class="panel help" hidden aria-labelledby="helpTitle">
+    <button class="panel-close" id="helpClose" aria-label="Close">×</button>
+    <h2 id="helpTitle">Features &amp; Instructions</h2>
+    <p>This map shows which Department of the Navy points of interest fall inside each congressional district of the 120th Congress, and who represents them.</p>
+    <h3>Explore the map</h3>
+    <ul>
+      <li><b>Hover</b> over a district for a moment to see its representative and the Navy, Marine Corps and contractor sites inside it.</li>
+      <li><b>Click</b> a district to pin those details in a side panel. Click any site in the list to zoom to it.</li>
+      <li><b>Click a site</b> (a shaded outline or dot) for its details and its district(s).</li>
+      <li>Zoom in to see district labels (e.g. <i>VA-2</i>) and site names.</li>
+    </ul>
+    <h3>House &amp; Senate</h3>
+    <p>Use the <b>House / Senate</b> switch at the top. Senate view hides district lines; hover or click a state to see both senators.</p>
+    <h3>Search</h3>
+    <p>The search bar finds <b>people</b> (representatives and senators), <b>districts</b> (type <i>VA-2</i> or <i>Virginia 2</i>), <b>states</b>, and <b>sites</b> (installations, reserve centers, contractors). Type <i>representative</i> or <i>senator</i> to list every member. Choosing a result zooms to it.</p>
+    <h3>Layers</h3>
+    <p>The <b>Layers</b> button turns site types on and off (Navy, Marine Corps, joint bases, reserve centers, contractors) and can shade districts held by <b>new members</b>. It also has shortcuts to Alaska, Hawaii and the territories. The legend at the bottom left shows what is currently on the map.</p>
+    <p class="hint">Uncalled races are marked as uncalled. Site locations are approximate in some cases.</p>
+  </aside>
 
   <div id="hovercard" class="hovercard" hidden></div>
   <div id="tip" class="tip" hidden></div>

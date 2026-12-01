@@ -37,7 +37,9 @@
   const DISTRICT_FILL = ['district-fill'];
   const DEBUG = new URLSearchParams(location.search).has('debug');
   const IS_TOUCH = window.matchMedia('(hover: none)').matches;
-  const HOUSE_CORE = ['District', 'State', 'Name', 'Party', 'Status'];
+  const HOUSE_CORE = ['District', 'State', 'Name', 'Party', 'Status', 'New Member'];
+  const NEW_MEMBER_COLOR = { D: '#2563eb', R: '#dc2626', I: '#7c3aed' };
+  const isYes = (v) => /^(yes|y|true|1)$/i.test(String(v ?? '').trim());
   const SENATE_CORE = ['State', 'Name', 'Party', 'Class', 'Status'];
 
   // ---------------------------------------------------------------- state
@@ -60,7 +62,7 @@
     hover: null,               // {kind, id}
     hoverTimer: null,
     selected: null,
-    toggles: { navy: true, usmc: true, joint: true, reserve: true, minor: false, contractors: true, basemap: false }
+    toggles: { navy: true, usmc: true, joint: true, reserve: false, minor: false, contractors: true, newMembers: false, basemap: false }
   };
 
   const $ = (s) => document.querySelector(s);
@@ -185,6 +187,22 @@
   map.touchZoomRotate.disableRotation();
   map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'bottom-right');
   map.addControl(new maplibregl.ScaleControl({ unit: 'imperial' }), 'bottom-left');
+  // Legend beside the scale bar; lists only the layers that are switched on.
+  const legendEl = document.createElement('div');
+  legendEl.className = 'maplibregl-ctrl legend'; legendEl.setAttribute('aria-label', 'Legend');
+  map.addControl({ onAdd: () => legendEl, onRemove: () => legendEl.remove() }, 'bottom-left');
+  function updateLegend() {
+    const t = S.toggles, items = [];
+    const sq = (c) => `<i style="background:${c}"></i>`, dot = (c) => `<i class="dot" style="background:${c}"></i>`;
+    const fill = (c) => `<i class="fill" style="background:${c};opacity:.45;border:1px solid ${c}"></i>`;
+    if (t.navy) items.push(`${sq(GROUP_COLOR.navy)}Navy`);
+    if (t.usmc) items.push(`${sq(GROUP_COLOR.usmc)}Marine Corps`);
+    if (t.joint) items.push(`${sq(GROUP_COLOR.joint)}Joint base`);
+    if (t.reserve) items.push(`${dot(GROUP_COLOR.reserve)}Reserve center`);
+    if (t.contractors) items.push(`${dot('#d97706')}Contractor`);
+    if (t.newMembers && S.chamber === 'house') items.push(`${fill(NEW_MEMBER_COLOR.D)}New member (D)`, `${fill(NEW_MEMBER_COLOR.R)}New member (R)`);
+    legendEl.innerHTML = items.map((x) => `<span>${x}</span>`).join('');
+  }
 
   function addLayers(labels) {
     // District + state outlines come pre-cut into tiles: the browser only downloads the area on screen,
@@ -211,6 +229,18 @@
     // (previously a second, invisible copy of every district line).
     map.addLayer({ id: 'district-fill', type: 'fill', source: 'bounds', 'source-layer': 'districts',
       paint: { 'fill-color': '#1f3864', 'fill-opacity': fillOpacity } });
+    // optional: light party-colored shading of districts held by new members (House tab "New Member" = Yes)
+    const nm = { D: [], R: [], I: [] };
+    for (const [id, r] of S.house) {
+      const party = String(r.Party || '').toUpperCase().slice(0, 1);
+      if (isYes(r['New Member']) && !isUncalled(r) && nm[party]) nm[party].push(id);
+    }
+    const nmColor = ['match', ['get', 'id']];
+    for (const [party, ids] of Object.entries(nm)) if (ids.length) nmColor.push(ids, NEW_MEMBER_COLOR[party]);
+    nmColor.push('rgba(0,0,0,0)');
+    map.addLayer({ id: 'district-new', type: 'fill', source: 'bounds', 'source-layer': 'districts', layout: { visibility: 'none' },
+      filter: ['in', ['get', 'id'], ['literal', [...nm.D, ...nm.R, ...nm.I]]],
+      paint: { 'fill-color': nmColor, 'fill-opacity': 0.16 } });
     map.addLayer({ id: 'district-line', type: 'line', source: 'bounds', 'source-layer': 'districts',
       paint: {
         'line-color': lit('#1f3864', '#1f3864', '#9aa4b2'),
@@ -281,6 +311,8 @@
     map.setLayoutProperty('con-pt', 'visibility', vis(t.contractors));
     map.setLayoutProperty('con-label', 'visibility', vis(t.contractors));
     map.setLayoutProperty('basemap', 'visibility', vis(t.basemap));
+    map.setLayoutProperty('district-new', 'visibility', vis(t.newMembers && S.chamber === 'house'));
+    updateLegend();
   }
 
   function setChamber(ch) {
@@ -290,6 +322,7 @@
     const house = ch === 'house';
     for (const id of ['district-fill', 'district-line', 'district-label']) map.setLayoutProperty(id, 'visibility', house ? 'visible' : 'none');
     map.setLayoutProperty('state-fill', 'visibility', house ? 'none' : 'visible');
+    applyToggles(); // new-member shading + legend depend on the chamber
     clearHover(); clearSelection(); closePanel();
     $('#q').value = '';
     $('#q').placeholder = house ? 'Search a representative, district (VA-2), or installation' : 'Search a senator, state, or installation';
@@ -424,7 +457,7 @@
       <div class="prof-name">${esc(name)}</div>
       <div class="prof-meta">${esc(id)} · ${esc(districtLabel(id))}</div>
       <div class="prof-meta">${esc([party, roleFor(id)].filter(Boolean).join(' · '))}</div>
-      ${r && r.Status ? `<span class="pill ${unc ? 'unc' : ''}">${esc(r.Status)}</span>` : ''}
+      ${r && r.Status ? `<span class="pill ${unc ? 'unc' : ''}">${esc(r.Status)}</span>` : ''}${r && isYes(r['New Member']) ? ' <span class="pill new">New member</span>' : ''}
     </div></div>`;
     if (r) h += extraKV(r, HOUSE_CORE);
     const insts = S.districtInsts.get(id) || [];
@@ -527,6 +560,7 @@
   // ---------------------------------------------------------------- panel
   let panelState = null;
   function openPanel(kind, id) {
+    closeHelp();
     panelState = { kind, id };
     refreshPanel();
     $('#panel').hidden = false;
@@ -673,7 +707,7 @@
       <dl class="kv">${kv.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')}</dl>
       ${extraKV(r, shown)}
       <div class="sect"><h3>Congressional district</h3><ul>${ds.map((d) => { const rr = S.house.get(d); return `<li><button data-district="${esc(d)}"><b>${esc(d)}</b> — ${esc(isUncalled(rr) ? 'Uncalled' : `${rr.Name} (${rr.Party})`)}</button></li>`; }).join('') || '<div class="none">Unknown</div>'}</ul></div>`;
-    $('#panel').hidden = false;
+    closeHelp(); $('#panel').hidden = false;
   }
   function goCon(id) {
     const f = S.contractors.find((c) => c.properties.id === id); if (!f) return;
@@ -781,6 +815,15 @@
   list.addEventListener('mousedown', (e) => { const li = e.target.closest('li[data-i]'); if (li) { e.preventDefault(); choose(results[+li.dataset.i]); } });
   document.addEventListener('click', (e) => { if (!e.target.closest('.search')) list.hidden = true; });
 
+  // ---------------------------------------------------------------- Features & Instructions
+  function closeHelp() { $('#help').hidden = true; $('#helpBtn').setAttribute('aria-expanded', 'false'); }
+  $('#helpBtn').addEventListener('click', () => {
+    if (!$('#help').hidden) { closeHelp(); return; }
+    closePanel(); clearSelection();
+    $('#help').hidden = false; $('#help').scrollTop = 0; $('#helpBtn').setAttribute('aria-expanded', 'true');
+  });
+  $('#helpClose').addEventListener('click', closeHelp);
+
   // ---------------------------------------------------------------- UI wiring
   document.querySelectorAll('.chamber button').forEach((b) => b.addEventListener('click', () => setChamber(b.dataset.chamber)));
   $('#layersBtn').addEventListener('click', () => {
@@ -793,7 +836,7 @@
   $('#jump').addEventListener('change', (e) => {
     const r = REGIONS[e.target.value]; if (r) map.fitBounds(r, { padding: 30, duration: 800 }); e.target.value = '';
   });
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && document.activeElement !== input) { closePanel(); clearSelection(); } });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && document.activeElement !== input) { closePanel(); clearSelection(); closeHelp(); } });
 
   // ---------------------------------------------------------------- ?debug diagnostics
   // Open the site with ?debug at the end of the address to show what the browser is working with.

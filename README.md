@@ -25,5 +25,5 @@ Any column you **add** to the House or Senate tabs (Committees, Military Service
 
 - Districts: U.S. Census TIGER/Line 2026, 120th Congress (`cd120`), clipped to the 2025 shoreline.
 - Installations: DoD MIRTA dataset, active Navy/USMC sites, plus Parris Island from Census TIGER.
-- Election results: Wikipedia results pages as of Nov 9, 2026. **Verify these before publishing.**
+- Election results: Wikipedia results pages as of Nov 13, 2026.
 - Optional street background: CARTO Positron tiles (free for low-volume use; check their terms before a high-traffic public launch).

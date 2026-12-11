@@ -85,7 +85,8 @@
     });
   }
 
-  const groupOf = (branch, component) => /reserve/i.test(component || '') ? 'reserve'
+  // "reserve" group = reserve centers + minor sites (Component = Reserve or Minor): one layer, off by default
+  const groupOf = (branch, component) => /reserve|minor/i.test(component || '') ? 'reserve'
     : /marine/i.test(branch) ? 'usmc' : /joint/i.test(branch) ? 'joint' : 'navy';
   const isNo = (v) => /^(no|n|false|0)$/i.test(String(v).trim());
 
@@ -121,7 +122,8 @@
         properties: {
           id: r.ID, name: r.Name, branch: r.Branch || 'Navy', category: r.Category || '', state: r.State || '',
           notes: r.Notes || '', group: groupOf(r.Branch || '', r.Component), minor: isNo(r.Show) ? 1 : 0,
-          pointOnly: geometry.type === 'Point' ? 1 : 0, quality: r['Location Quality'] || '', row: r
+          pointOnly: geometry.type === 'Point' ? 1 : 0, quality: r['Location Quality'] || '', row: r,
+          isReserveCenter: /reserve/i.test(r.Component || '') ? 1 : 0
         }
       };
       f.properties.lon = isFinite(lon) ? lon : turf.pointOnFeature(f).geometry.coordinates[0];
@@ -134,7 +136,7 @@
       .map((f) => ({ f, bb: turf.bbox(f) }));
     for (const f of S.inst) {
       f.properties.tenants = f.properties.tenants || [];
-      if (f.properties.group !== 'reserve' || f.geometry.type !== 'Point') continue;
+      if (!f.properties.isReserveCenter || f.geometry.type !== 'Point') continue; // minor sites are never "tenants"
       const [lon, lat] = f.geometry.coordinates;
       const h = hosts.find(({ f: hf, bb }) => lon >= bb[0] && lon <= bb[2] && lat >= bb[1] && lat <= bb[3] && turf.booleanPointInPolygon([lon, lat], hf));
       if (h) { f.properties.host = h.f.properties.id; f.properties.onBase = 1; (h.f.properties.tenants ||= []).push(f.properties.id); }
@@ -198,7 +200,7 @@
     if (t.navy) items.push(`${sq(GROUP_COLOR.navy)}Navy`);
     if (t.usmc) items.push(`${sq(GROUP_COLOR.usmc)}Marine Corps`);
     if (t.joint) items.push(`${sq(GROUP_COLOR.joint)}Joint base`);
-    if (t.reserve) items.push(`${dot(GROUP_COLOR.reserve)}Reserve center`);
+    if (t.reserve) items.push(`${dot(GROUP_COLOR.reserve)}Reserve / minor site`);
     if (t.contractors) items.push(`${dot('#d97706')}Contractor`);
     if (t.newMembers && S.chamber === 'house') items.push(`${fill(NEW_MEMBER_COLOR.D)}New member (D)`, `${fill(NEW_MEMBER_COLOR.R)}New member (R)`);
     legendEl.innerHTML = items.map((x) => `<span>${x}</span>`).join('');
@@ -466,7 +468,7 @@
     const reserve = visible.filter((f) => f.properties.group === 'reserve');
     h += instSection('DoN installations in district', active, full, 6,
       'None inside this district. Nearby sites are visible on the map.');
-    if (S.toggles.reserve && reserve.length) h += instSection('Reserve centers in district', reserve, full, 3, '');
+    if (S.toggles.reserve && reserve.length) h += instSection('Reserve centers &amp; minor sites in district', reserve, full, 3, '');
     if (S.toggles.contractors) h += conSection('Defense contractors in district', S.districtCons.get(id) || [], full, 4);
     if (!full) h += `<div class="hint">${IS_TOUCH ? '' : 'Click the district to pin details.'}</div>`;
     return h;
@@ -737,7 +739,7 @@
     for (const st of S.stateBbox.keys()) index.push({ type: 'state', key: st, title: STATE_NAMES[st] || st, sub: 'State — view senators', text: `${(STATE_NAMES[st] || st).toLowerCase()} | ${st.toLowerCase()}` });
     for (const f of S.inst) {
       const p = f.properties;
-      index.push({ type: p.group === 'reserve' ? 'res' : 'inst', key: p.id, title: p.name, sub: `${p.category} · ${STATE_NAMES[p.state] || p.state}${p.minor ? ' · minor site' : ''}`,
+      index.push({ type: p.group === 'reserve' ? 'res' : 'inst', key: p.id, title: p.name, sub: `${p.category} · ${STATE_NAMES[p.state] || p.state}${p.group === 'reserve' && !p.isReserveCenter ? ' · minor site' : ''}`,
         text: [p.name, p.row['Source Name'] || '', p.category, p.state].join(' | ').toLowerCase(), minor: p.minor });
     }
     for (const f of S.contractors) index.push({ type: 'con', key: f.properties.id, title: f.properties.company && !f.properties.name.includes(f.properties.company) ? `${f.properties.company} — ${f.properties.name}` : f.properties.name, sub: ['Contractor', f.properties.category, STATE_NAMES[f.properties.state] || f.properties.state].filter(Boolean).join(' · '), text: [f.properties.name, f.properties.company, f.properties.row['Products / Programs'] || '', f.properties.state].join(' | ').toLowerCase() });

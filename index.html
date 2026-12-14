@@ -7,8 +7,49 @@
   <meta name="description" content="Interactive map of U.S. congressional districts (120th Congress) with Department of the Navy installations.">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.css">
   <link rel="stylesheet" href="styles.css">
+  <script>
+    // Simple password screen. This only hides the page from casual visitors: the data files are
+    // still public. To change the password, put the new one (lower case) through gateHash() in the
+    // browser console and paste the result into GATE_HASH.
+    (function () {
+      var GATE_HASH = '1961pqhj2i9', KEY = 'donmap.unlocked';
+      window.gateHash = function (s, seed) {
+        seed = seed || 7; var a = 0xdeadbeef ^ seed, b = 0x41c6ce57 ^ seed;
+        for (var i = 0; i < s.length; i++) { var c = s.charCodeAt(i); a = Math.imul(a ^ c, 2654435761); b = Math.imul(b ^ c, 1597334677); }
+        a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
+        b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
+        return (4294967296 * (2097151 & b) + (a >>> 0)).toString(36);
+      };
+      var ok = false; try { ok = localStorage.getItem(KEY) === GATE_HASH; } catch (e) {}
+      if (!ok) document.documentElement.classList.add('locked');
+      window.gateTry = function (pw) {
+        if (gateHash(String(pw).trim().toLowerCase()) !== GATE_HASH) return false;
+        try { localStorage.setItem(KEY, GATE_HASH); } catch (e) {}
+        document.documentElement.classList.remove('locked');
+        return true;
+      };
+    })();
+  </script>
 </head>
 <body>
+  <div id="gate" class="gate" role="dialog" aria-modal="true" aria-labelledby="gateTitle">
+    <form class="gate-box" id="gateForm" autocomplete="off">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <h2 id="gateTitle">DoN Congressional Map</h2>
+      <p>Enter the password to view the map.</p>
+      <input type="password" id="gatePw" aria-label="Password" placeholder="Password" autofocus>
+      <button type="submit">Enter</button>
+      <p class="gate-err" id="gateErr" hidden>Incorrect password.</p>
+    </form>
+  </div>
+  <script>
+    document.getElementById('gateForm').addEventListener('submit', function (e) {
+      e.preventDefault();
+      var pw = document.getElementById('gatePw');
+      if (gateTry(pw.value)) { window.dispatchEvent(new Event('resize')); return; }
+      document.getElementById('gateErr').hidden = false; pw.select();
+    });
+  </script>
   <header class="topbar">
     <div class="brand">
       <span class="brand-mark" aria-hidden="true"></span>

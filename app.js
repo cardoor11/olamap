@@ -154,6 +154,39 @@
     return labels;
   }
 
+  // ---------------------------------------------------------------- lite mode
+  // Some computers (many government laptops, remote/isolated browsers) draw the map in software,
+  // without the graphics chip. Lite mode keeps every feature but draws at lower resolution while the
+  // map moves (sharpening once it stops), skips fly-to animations and checks hover less often.
+  // It turns on by itself only when the browser reports software drawing, or when panning is measured
+  // below ~12 frames a second. A choice made in the Layers menu (or ?lite / ?lite=0) always wins.
+  const LITE_KEY = 'donmap.lite';
+  const LITE = { on: false, reason: '', resizing: false, low: false, timer: 0 };
+  const litePref = (() => {
+    const q = new URLSearchParams(location.search);
+    if (q.has('lite')) return /^(0|off|false|no)$/i.test(q.get('lite')) ? 'off' : 'on';
+    try { return localStorage.getItem(LITE_KEY) || ''; } catch (e) { return ''; }
+  })();
+  function detectSoftwareGraphics() {
+    try {
+      const c = document.createElement('canvas');
+      const opts = { failIfMajorPerformanceCaveat: true };
+      const gl = c.getContext('webgl2', opts) || c.getContext('webgl', opts);
+      if (!gl) { // no hardware context; is there a slow one?
+        const any = c.getContext('webgl2') || c.getContext('webgl');
+        return any ? 'graphics acceleration unavailable' : '';
+      }
+      const ext = gl.getExtension('WEBGL_debug_renderer_info');
+      const r = String(ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER));
+      const lose = gl.getExtension('WEBGL_lose_context'); if (lose) lose.loseContext();
+      return /swiftshader|llvmpipe|softpipe|basic render|microsoft basic|\bwarp\b|software/i.test(r) ? `software drawing (${r.replace(/\s*\(.*$/, '').slice(0, 40)})` : '';
+    } catch (e) { return ''; }
+  }
+  const autoLiteReason = litePref ? '' : detectSoftwareGraphics();
+  LITE.on = litePref === 'on' || !!autoLiteReason;
+  LITE.reason = litePref ? (litePref === 'on' ? 'turned on by you' : '') : autoLiteReason;
+  const anim = (o) => (LITE.on ? { ...o, duration: 0, animate: false } : o);
+
   // ---------------------------------------------------------------- map
   const tileProtocol = new pmtiles.Protocol();
   maplibregl.addProtocol('pmtiles', tileProtocol.tile);
@@ -162,6 +195,7 @@
   const map = new maplibregl.Map({
     container: 'map',
     fadeDuration: 0,           // no label fade animations (fewer redraws on slow machines)
+    renderWorldCopies: !LITE.on,
     bounds: CONUS,
     fitBoundsOptions: { padding: 20 },
     minZoom: 1.5,
@@ -592,7 +626,7 @@
                   : { top: 40, bottom: 40, left: 380, right: 40 };
   }
   function fit(bbox, maxZoom) {
-    map.fitBounds([[bbox[0], bbox[1]], [bbox[2], bbox[3]]], { padding: panelPadding(), maxZoom, duration: 900 });
+    map.fitBounds([[bbox[0], bbox[1]], [bbox[2], bbox[3]]], anim({ padding: panelPadding(), maxZoom, duration: 900 }));
   }
   function goDistrict(id) {
     if (!S.districtBbox.has(id)) return;
@@ -616,7 +650,7 @@
     clearSelection(); S.selected = { kind: 'inst', id }; setFS(S.selected, { sel: true });
     openPanel('inst', id);
     const bb = turf.bbox(f);
-    if (f.geometry.type === 'Point') map.flyTo({ center: f.geometry.coordinates, zoom: 13, padding: panelPadding() });
+    if (f.geometry.type === 'Point') map.flyTo(anim({ center: f.geometry.coordinates, zoom: 13, padding: panelPadding() }));
     else fit(bb, 13.5);
   }
 
@@ -642,7 +676,9 @@
   let pendingMove = null;
   function onMoveThrottled(e) {
     const idle = !pendingMove; pendingMove = e;
-    if (idle) requestAnimationFrame(() => { const ev = pendingMove; pendingMove = null; onMove(ev); });
+    if (!idle) return;
+    const run = () => { const ev = pendingMove; pendingMove = null; onMove(ev); };
+    if (LITE.on) setTimeout(run, 90); else requestAnimationFrame(run); // lite: ~11 hit-tests a second
   }
   function onMove(e) {
     lastPt = e.point;
@@ -714,7 +750,7 @@
   function goCon(id) {
     const f = S.contractors.find((c) => c.properties.id === id); if (!f) return;
     if (!S.toggles.contractors) { S.toggles.contractors = true; syncToggleInputs(); applyToggles(); }
-    map.flyTo({ center: f.geometry.coordinates, zoom: Math.max(map.getZoom(), 11), padding: panelPadding() });
+    map.flyTo(anim({ center: f.geometry.coordinates, zoom: Math.max(map.getZoom(), 11), padding: panelPadding() }));
     showContractor(id);
   }
 
@@ -836,9 +872,59 @@
     S.toggles[i.dataset.layer] = i.checked; applyToggles(); refreshPanel();
   }));
   $('#jump').addEventListener('change', (e) => {
-    const r = REGIONS[e.target.value]; if (r) map.fitBounds(r, { padding: 30, duration: 800 }); e.target.value = '';
+    const r = REGIONS[e.target.value]; if (r) map.fitBounds(r, anim({ padding: 30, duration: 800 })); e.target.value = '';
   });
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && document.activeElement !== input) { closePanel(); clearSelection(); closeHelp(); } });
+
+  // ---------------------------------------------------------------- lite mode: runtime
+  const fullRatio = () => window.devicePixelRatio || 1;
+  function setRatio(r) { // resize() fires movestart/moveend; flag them so nothing reacts
+    LITE.resizing = true; try { map.setPixelRatio(r); } finally { LITE.resizing = false; }
+  }
+  function sharpen() { clearTimeout(LITE.timer); if (LITE.low) { LITE.low = false; setRatio(fullRatio()); } }
+  map.on('movestart', () => {
+    if (LITE.resizing || !LITE.on) return;
+    clearTimeout(LITE.timer);
+    if (!LITE.low) { LITE.low = true; setRatio(Math.max(0.5, fullRatio() * 0.5)); }
+  });
+  map.on('moveend', () => {
+    if (LITE.resizing || !LITE.on) return;
+    clearTimeout(LITE.timer);
+    LITE.timer = setTimeout(() => { if (!map.isMoving()) sharpen(); }, 250);
+  });
+  function setLite(on, reason, remember) {
+    LITE.on = on; LITE.reason = on ? reason : '';
+    if (remember) { try { localStorage.setItem(LITE_KEY, on ? 'on' : 'off'); } catch (e) { /* storage blocked */ } }
+    if (!on) sharpen();
+    map.setRenderWorldCopies(!on);
+    const box = $('#liteToggle'); if (box) box.checked = on;
+  }
+  $('#liteToggle').checked = LITE.on;
+  $('#liteToggle').addEventListener('change', (e) => setLite(e.target.checked, 'turned on by you', true));
+  function liteNotice() {
+    setStatus('Lite mode is on for smoother drawing on this computer. You can turn it off in Layers.');
+    setTimeout(() => $('#status').classList.add('hide'), 7000);
+  }
+  // Backup check for slow machines the browser doesn't flag: measure frame rate during the first
+  // ~3 seconds of panning/zooming. Fast machines stay at full quality.
+  if (!litePref && !LITE.on) {
+    let moving = false, frames = 0, ms = 0, t0 = 0, done = false;
+    const count = () => { if (moving) { frames++; requestAnimationFrame(count); } };
+    map.on('movestart', () => {
+      if (done || LITE.resizing || document.hidden) return;
+      moving = true; t0 = performance.now(); requestAnimationFrame(count);
+    });
+    map.on('moveend', () => {
+      if (!moving || LITE.resizing) return;
+      moving = false;
+      if (document.hidden) return;
+      ms += performance.now() - t0;
+      if (ms < 3000) return;
+      done = true;
+      const fps = frames / (ms / 1000);
+      if (fps < 12) { setLite(true, `measured ${fps.toFixed(0)} fps while moving`); liteNotice(); }
+    });
+  }
 
   // ---------------------------------------------------------------- ?debug diagnostics
   // Open the site with ?debug at the end of the address to show what the browser is working with.
@@ -870,6 +956,7 @@
         ['Graphics API', glVer],
         ['Display scaling', `${Math.round(dpr * 100)}%  (includes browser zoom)`],
         ['Map drawn at', `${have[0]}×${have[1]} px for a ${cw}×${ch} area` + (sharp ? '  ✓ full sharpness' : `  ⚠ reduced (needs ${want[0]}×${want[1]})`)],
+        ['Lite mode', LITE.on ? `on — ${LITE.reason}` : (litePref === 'off' ? 'off (turned off by you)' : 'off')],
         ['Frame rate', `${fps} fps` + (fps && fps < 30 ? '  ⚠ choppy' : '')],
         ['Main-thread stalls', `${longN} over 50 ms, longest ${Math.round(longMax)} ms, total ${Math.round(longTotal)} ms`],
         ['Ready after', S.readyMs ? `${(S.readyMs / 1000).toFixed(1)} s` : '…'],
@@ -912,11 +999,12 @@
       if (!IS_TOUCH) {
         map.on('mousemove', onMoveThrottled);
         map.getCanvas().addEventListener('mouseleave', clearHover);
-        map.on('movestart', () => { card.hidden = true; tip.hidden = true; });
+        map.on('movestart', () => { if (!LITE.resizing) { card.hidden = true; tip.hidden = true; } });
       }
       map.on('click', onClick);
       S.readyMs = performance.now();
-      setStatus('Ready'); setTimeout(() => $('#status').classList.add('hide'), 600);
+      if (LITE.on && autoLiteReason) liteNotice();
+      else { setStatus('Ready'); setTimeout(() => $('#status').classList.add('hide'), 600); }
       resolveDistricts().catch((e) => console.error(e));
       if (DEBUG) startDebug();
     } catch (err) {

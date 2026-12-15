@@ -1,4 +1,4 @@
-/* DoN Congressional Map — draft
+/* Congressional Map — draft
  * Data:  data/map_data.xlsx (edited by hand)
  *        geo/boundaries.pmtiles (district + state outlines as map tiles)  and  geo/lookups.json
  *        (pre-computed districts for every site) — both made by prep/build.mjs

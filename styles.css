@@ -242,3 +242,17 @@ html.locked body > :not(.gate):not(script) { visibility: hidden; }
   background: var(--accent); color: #fff; cursor: pointer;
 }
 .gate-box .gate-err { color: #b91c1c; font-weight: 600; }
+
+/* ---------- service members layer ---------- */
+.layers label.two-line { align-items: flex-start; }
+.layers label.two-line > span:last-child { display: flex; flex-direction: column; }
+.layers label small { font-size: 11.5px; color: var(--muted); line-height: 1.3; margin-top: 1px; }
+.layers label.sub { padding-left: 24px; font-size: 13px; }
+.layers label.off { opacity: .45; cursor: default; }
+.sw-sm { background: #31a354; }
+.sw-sm-total { background: linear-gradient(90deg, #bae4b3, #006d2c); }
+.sw-sm-pct { background: linear-gradient(90deg, #dcc4e2, #682a7a); }
+.stat { font-size: 13px; line-height: 1.45; }
+.stat b { font-size: 16px; }
+.stat span { color: var(--muted); font-size: 12.5px; }
+.legend .legend-scale { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 3px 10px; }

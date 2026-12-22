@@ -62,7 +62,9 @@
     hover: null,               // {kind, id}
     hoverTimer: null,
     selected: null,
-    toggles: { navy: true, usmc: true, joint: true, reserve: false, minor: false, contractors: true, newMembers: false, basemap: false }
+    toggles: { navy: true, usmc: true, joint: true, reserve: false, minor: false, contractors: true, newMembers: false, basemap: false, serviceMembers: true },
+    smHeat: '',                // '' | 'total' | 'pct': optional state heat map (Service members layer)
+    sm: new Map()              // state -> { ad: active-duty Navy by home of record, pop: population }
   };
 
   const $ = (s) => document.querySelector(s);
@@ -107,6 +109,10 @@
     for (const r of readSheet(wb, 'Senate')) {
       if (!r.State) continue; const k = String(r.State).toUpperCase();
       if (!S.senate.has(k)) S.senate.set(k, []); S.senate.get(k).push(r);
+    }
+    for (const r of readSheet(wb, 'Service Members')) {
+      const st = String(r.State || '').trim().toUpperCase(), ad = Number(r['Active Duty Navy']), pop = Number(r.Population);
+      if (st && Number.isFinite(ad)) S.sm.set(st, { ad, pop: pop > 0 ? pop : 0 });
     }
 
     // installations: geometry from topojson joined to sheet rows by ID; rows w/o geometry use lat/lon
@@ -237,7 +243,45 @@
     if (t.reserve) items.push(`${dot(GROUP_COLOR.reserve)}Reserve / minor site`);
     if (t.contractors) items.push(`${dot('#d97706')}Contractor`);
     if (t.newMembers && S.chamber === 'house') items.push(`${fill(NEW_MEMBER_COLOR.D)}New member (D)`, `${fill(NEW_MEMBER_COLOR.R)}New member (R)`);
-    legendEl.innerHTML = items.map((x) => `<span>${x}</span>`).join('');
+    let h = items.map((x) => `<span>${x}</span>`).join('');
+    if (t.serviceMembers && S.smHeat && S.sm.size) h += `<div class="legend-scale">${smLegend(S.smHeat)}</div>`;
+    legendEl.innerHTML = h;
+  }
+
+  // ---------------------------------------------------------------- service members (home of record)
+  const SM_COLORS = {
+    total: ['#edf8e9', '#bae4b3', '#74c476', '#31a354', '#006d2c'], // greens
+    pct: ['#f6eff7', '#dcc4e2', '#c08fca', '#9a57a8', '#682a7a']    // plums
+  };
+  const smValue = (kind, d) => (kind === 'pct' ? (d.pop ? (d.ad / d.pop) * 100 : null) : d.ad);
+  const nice = (v) => { const m = 10 ** (Math.floor(Math.log10(Math.abs(v))) - 1); return Math.round(v / m) * m; }; // 2 significant digits
+  function smBreaks(kind) { // 5 classes, split at the 20/40/60/80 % points of the states
+    const vals = [...S.sm.values()].map((d) => smValue(kind, d)).filter((v) => v != null).sort((a, b) => a - b);
+    if (!vals.length) return [];
+    return [0.2, 0.4, 0.6, 0.8].map((q) => nice(vals[Math.floor(q * (vals.length - 1))]));
+  }
+  const fmtNum = (n) => Math.round(n).toLocaleString('en-US');
+  const fmtShort = (n) => (n >= 1000 ? `${+(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : `${n}`);
+  const fmtPct = (n) => `${n.toFixed(n < 0.1 ? 3 : 2)}%`;
+  function smClass(v, br) { let i = 0; while (i < br.length && v >= br[i]) i++; return i; }
+  function smPaint(kind) {
+    const br = smBreaks(kind), expr = ['match', ['get', 'st']];
+    for (const [st, d] of S.sm) { const v = smValue(kind, d); if (v != null) expr.push(st, SM_COLORS[kind][smClass(v, br)]); }
+    expr.push('rgba(0,0,0,0)');
+    return S.sm.size ? expr : 'rgba(0,0,0,0)';
+  }
+  function smLegend(kind) {
+    const br = smBreaks(kind), c = SM_COLORS[kind], f = kind === 'pct' ? fmtPct : fmtShort;
+    const labels = [`< ${f(br[0])}`, ...br.slice(0, -1).map((b, i) => `${f(b)}–${f(br[i + 1])}`), `${f(br[br.length - 1])}+`];
+    return `<b>${kind === 'pct' ? 'Navy active duty, % of residents' : 'Navy active duty, total'}:</b> ` +
+      labels.map((l, i) => `<span><i style="background:${c[i]};border:1px solid rgba(0,0,0,.15)"></i>${l}</span>`).join('');
+  }
+  function smSection(st, statewide) {
+    if (!S.toggles.serviceMembers) return '';
+    const d = S.sm.get(st); if (!d) return '';
+    const pct = d.pop ? (d.ad / d.pop) * 100 : null;
+    return `<div class="sect"><h3>Navy service members from ${esc(STATE_NAMES[st] || st)}${statewide ? ' (statewide)' : ''}</h3>
+      <div class="stat"><b>${fmtNum(d.ad)}</b> active duty by home of record${pct != null ? `<br><span>${fmtPct(pct)} of residents · about 1 in ${fmtNum(d.pop / d.ad)}</span>` : ''}</div></div>`;
   }
 
   function addLayers(labels) {
@@ -274,6 +318,8 @@
     const nmColor = ['match', ['get', 'id']];
     for (const [party, ids] of Object.entries(nm)) if (ids.length) nmColor.push(ids, NEW_MEMBER_COLOR[party]);
     nmColor.push('rgba(0,0,0,0)');
+    map.addLayer({ id: 'sm-heat', type: 'fill', source: 'bounds', 'source-layer': 'states', layout: { visibility: 'none' },
+      paint: { 'fill-color': 'rgba(0,0,0,0)', 'fill-opacity': 0.62 } });
     map.addLayer({ id: 'district-new', type: 'fill', source: 'bounds', 'source-layer': 'districts', layout: { visibility: 'none' },
       filter: ['in', ['get', 'id'], ['literal', [...nm.D, ...nm.R, ...nm.I]]],
       paint: { 'fill-color': nmColor, 'fill-opacity': 0.16 } });
@@ -348,6 +394,13 @@
     map.setLayoutProperty('con-label', 'visibility', vis(t.contractors));
     map.setLayoutProperty('basemap', 'visibility', vis(t.basemap));
     map.setLayoutProperty('district-new', 'visibility', vis(t.newMembers && S.chamber === 'house'));
+    const heat = t.serviceMembers && S.smHeat && S.sm.size ? S.smHeat : '';
+    if (heat) map.setPaintProperty('sm-heat', 'fill-color', smPaint(heat));
+    map.setLayoutProperty('sm-heat', 'visibility', vis(heat));
+    document.querySelectorAll('#layers input[data-heat]').forEach((i) => {
+      i.disabled = !t.serviceMembers; i.checked = i.dataset.heat === S.smHeat;
+      i.closest('label').classList.toggle('off', !t.serviceMembers);
+    });
     updateLegend();
   }
 
@@ -496,6 +549,7 @@
       ${r && r.Status ? `<span class="pill ${unc ? 'unc' : ''}">${esc(r.Status)}</span>` : ''}${r && isYes(r['New Member']) ? ' <span class="pill new">New member</span>' : ''}
     </div></div>`;
     if (r) h += extraKV(r, HOUSE_CORE);
+    h += smSection(id.split('-')[0], true);
     const insts = S.districtInsts.get(id) || [];
     const visible = insts.map((i) => S.instById.get(i)).filter((f) => f && instVisible(f));
     const active = visible.filter((f) => f.properties.group !== 'reserve');
@@ -545,6 +599,7 @@
     let h = `<div class="prof-meta" style="margin-bottom:8px;font-weight:600;color:var(--ink);font-size:14px">${esc(STATE_NAMES[st] || st)}</div>`;
     if (!sens.length) h += `<div class="none" style="color:var(--muted)">No U.S. senators. Represented in the House by a non-voting ${st === 'PR' ? 'Resident Commissioner' : 'delegate'}.</div>`;
     else h += '<div class="sen-pair">' + sens.map((r) => `<div>${senatorBlock(r)}</div>`).join('') + '</div>';
+    h += smSection(st, false);
     const insts = S.inst.filter((f) => f.properties.state === st && instVisible(f));
     h += `<div class="sect"><h3>DoN installations in state (${insts.length})</h3>`;
     if (!insts.length) h += '<div class="none">None listed.</div>';
@@ -867,6 +922,10 @@
   $('#layersBtn').addEventListener('click', () => {
     const open = $('#layers').hidden; $('#layers').hidden = !open; $('#layersBtn').setAttribute('aria-expanded', String(open));
   });
+  document.querySelectorAll('#layers input[data-heat]').forEach((i) => i.addEventListener('change', () => {
+    S.smHeat = i.checked ? i.dataset.heat : ''; // one heat map at a time
+    applyToggles();
+  }));
   function syncToggleInputs() { document.querySelectorAll('#layers input[data-layer]').forEach((i) => { i.checked = !!S.toggles[i.dataset.layer]; }); }
   document.querySelectorAll('#layers input[data-layer]').forEach((i) => i.addEventListener('change', () => {
     S.toggles[i.dataset.layer] = i.checked; applyToggles(); refreshPanel();

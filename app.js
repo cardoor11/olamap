@@ -253,7 +253,8 @@
     total: ['#edf8e9', '#bae4b3', '#74c476', '#31a354', '#006d2c'], // greens
     pct: ['#f6eff7', '#dcc4e2', '#c08fca', '#9a57a8', '#682a7a']    // plums
   };
-  const smValue = (kind, d) => (kind === 'pct' ? (d.pop ? (d.ad / d.pop) * 100 : null) : d.ad);
+  // 'pct' is shown as "1 in N residents" (N = population / active duty), which is easier to picture than 0.06 %
+  const smValue = (kind, d) => (kind === 'pct' ? (d.pop && d.ad ? d.pop / d.ad : null) : d.ad);
   const nice = (v) => { const m = 10 ** (Math.floor(Math.log10(Math.abs(v))) - 1); return Math.round(v / m) * m; }; // 2 significant digits
   function smBreaks(kind) { // 5 classes, split at the 20/40/60/80 % points of the states
     const vals = [...S.sm.values()].map((d) => smValue(kind, d)).filter((v) => v != null).sort((a, b) => a - b);
@@ -262,26 +263,26 @@
   }
   const fmtNum = (n) => Math.round(n).toLocaleString('en-US');
   const fmtShort = (n) => (n >= 1000 ? `${+(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : `${n}`);
-  const fmtPct = (n) => `${n.toFixed(n < 0.1 ? 3 : 2)}%`;
-  function smClass(v, br) { let i = 0; while (i < br.length && v >= br[i]) i++; return i; }
+  function smClass(v, br, kind) { let i = 0; while (i < br.length && v >= br[i]) i++; return kind === 'pct' ? br.length - i : i; } // smaller N = darker
   function smPaint(kind) {
     const br = smBreaks(kind), expr = ['match', ['get', 'st']];
-    for (const [st, d] of S.sm) { const v = smValue(kind, d); if (v != null) expr.push(st, SM_COLORS[kind][smClass(v, br)]); }
+    for (const [st, d] of S.sm) { const v = smValue(kind, d); if (v != null) expr.push(st, SM_COLORS[kind][smClass(v, br, kind)]); }
     expr.push('rgba(0,0,0,0)');
     return S.sm.size ? expr : 'rgba(0,0,0,0)';
   }
   function smLegend(kind) {
-    const br = smBreaks(kind), c = SM_COLORS[kind], f = kind === 'pct' ? fmtPct : fmtShort;
-    const labels = [`< ${f(br[0])}`, ...br.slice(0, -1).map((b, i) => `${f(b)}–${f(br[i + 1])}`), `${f(br[br.length - 1])}+`];
-    return `<b>${kind === 'pct' ? 'Navy active duty, % of residents' : 'Navy active duty, total'}:</b> ` +
+    const br = smBreaks(kind), c = SM_COLORS[kind];
+    const labels = kind === 'pct'
+      ? [`1 in ${fmtNum(br[3])}+`, ...[2, 1, 0].map((i) => `1 in ${fmtNum(br[i])}–${fmtNum(br[i + 1])}`), `1 in < ${fmtNum(br[0])}`]
+      : [`< ${fmtShort(br[0])}`, ...br.slice(0, -1).map((b, i) => `${fmtShort(b)}–${fmtShort(br[i + 1])}`), `${fmtShort(br[br.length - 1])}+`];
+    return `<b>${kind === 'pct' ? 'Navy active duty, share of residents' : 'Navy active duty, total'}:</b> ` +
       labels.map((l, i) => `<span><i style="background:${c[i]};border:1px solid rgba(0,0,0,.15)"></i>${l}</span>`).join('');
   }
   function smSection(st, statewide) {
     if (!S.toggles.serviceMembers) return '';
     const d = S.sm.get(st); if (!d) return '';
-    const pct = d.pop ? (d.ad / d.pop) * 100 : null;
     return `<div class="sect"><h3>Navy service members from ${esc(STATE_NAMES[st] || st)}${statewide ? ' (statewide)' : ''}</h3>
-      <div class="stat"><b>${fmtNum(d.ad)}</b> active duty by home of record${pct != null ? `<br><span>${fmtPct(pct)} of residents · about 1 in ${fmtNum(d.pop / d.ad)}</span>` : ''}</div></div>`;
+      <div class="stat"><b>${fmtNum(d.ad)}</b> active duty by home of record${d.pop && d.ad ? ` · <span>about 1 in ${fmtNum(d.pop / d.ad)} residents</span>` : ''}</div></div>`;
   }
 
   function addLayers(labels) {
@@ -549,7 +550,6 @@
       ${r && r.Status ? `<span class="pill ${unc ? 'unc' : ''}">${esc(r.Status)}</span>` : ''}${r && isYes(r['New Member']) ? ' <span class="pill new">New member</span>' : ''}
     </div></div>`;
     if (r) h += extraKV(r, HOUSE_CORE);
-    h += smSection(id.split('-')[0], true);
     const insts = S.districtInsts.get(id) || [];
     const visible = insts.map((i) => S.instById.get(i)).filter((f) => f && instVisible(f));
     const active = visible.filter((f) => f.properties.group !== 'reserve');
@@ -558,6 +558,7 @@
       'None inside this district. Nearby sites are visible on the map.');
     if (S.toggles.reserve && reserve.length) h += instSection('Reserve centers &amp; minor sites in district', reserve, full, 3, '');
     if (S.toggles.contractors) h += conSection('Defense contractors in district', S.districtCons.get(id) || [], full, 4);
+    h += smSection(id.split('-')[0], true);
     if (!full) h += `<div class="hint">${IS_TOUCH ? '' : 'Click the district to pin details.'}</div>`;
     return h;
   }
@@ -599,7 +600,6 @@
     let h = `<div class="prof-meta" style="margin-bottom:8px;font-weight:600;color:var(--ink);font-size:14px">${esc(STATE_NAMES[st] || st)}</div>`;
     if (!sens.length) h += `<div class="none" style="color:var(--muted)">No U.S. senators. Represented in the House by a non-voting ${st === 'PR' ? 'Resident Commissioner' : 'delegate'}.</div>`;
     else h += '<div class="sen-pair">' + sens.map((r) => `<div>${senatorBlock(r)}</div>`).join('') + '</div>';
-    h += smSection(st, false);
     const insts = S.inst.filter((f) => f.properties.state === st && instVisible(f));
     h += `<div class="sect"><h3>DoN installations in state (${insts.length})</h3>`;
     if (!insts.length) h += '<div class="none">None listed.</div>';
@@ -611,6 +611,7 @@
       if (cons.length && !full) h += `<div class="sect"><h3>Defense contractors in state (${cons.length})</h3></div>`;
       else h += conSection('Defense contractors in state', cons, full, 0);
     }
+    h += smSection(st, false);
     return h;
   }
 
@@ -924,11 +925,14 @@
   });
   document.querySelectorAll('#layers input[data-heat]').forEach((i) => i.addEventListener('change', () => {
     S.smHeat = i.checked ? i.dataset.heat : ''; // one heat map at a time
+    if (S.smHeat && S.toggles.newMembers) { S.toggles.newMembers = false; syncToggleInputs(); } // one shading layer at a time
     applyToggles();
   }));
   function syncToggleInputs() { document.querySelectorAll('#layers input[data-layer]').forEach((i) => { i.checked = !!S.toggles[i.dataset.layer]; }); }
   document.querySelectorAll('#layers input[data-layer]').forEach((i) => i.addEventListener('change', () => {
-    S.toggles[i.dataset.layer] = i.checked; applyToggles(); refreshPanel();
+    S.toggles[i.dataset.layer] = i.checked;
+    if (i.dataset.layer === 'newMembers' && i.checked) S.smHeat = ''; // one shading layer at a time
+    applyToggles(); refreshPanel();
   }));
   $('#jump').addEventListener('change', (e) => {
     const r = REGIONS[e.target.value]; if (r) map.fitBounds(r, anim({ padding: 30, duration: 800 })); e.target.value = '';
